@@ -1,0 +1,32 @@
+{
+  "name": "codex-ultracode",
+  "version": "0.1.0",
+  "description": "Deterministic multi-agent orchestrator for OpenAI Codex (TypeScript port of the ultracode kit) on @openai/codex-sdk, with an optional in-session MCP-server front door.",
+  "type": "module",
+  "engines": { "node": ">=18" },
+  "bin": {
+    "ultracode-mcp": "dist/mcpServer.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "preflight": "tsx src/preflight.ts",
+    "test": "vitest run",
+    "smoke:esm": "node --input-type=module -e \"import('@openai/codex-sdk').then(()=>console.log('esm import ok'))\"",
+    "live": "tsx test/live-smoke.ts",
+    "mcp:call": "tsx test/mcp-call.ts",
+    "mcp": "tsx src/mcpServer.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@openai/codex-sdk": "^0.125.0",
+    "zod": "^3.23.8",
+    "zod-to-json-schema": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.12.0",
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.0",
+    "vitest": "^1.6.0"
+  }
+}

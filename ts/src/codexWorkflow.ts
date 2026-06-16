@@ -15,14 +15,18 @@ import { runAgent as sdkRunAgent, resumeAgent as sdkResumeAgent, type RunResult 
 // ---- config (env knobs mirror the Python kit) ----
 export const MODEL = process.env.CODEX_WF_MODEL ?? "gpt-5.5";
 export const EFFORT = process.env.CODEX_WF_EFFORT ?? "medium";
-export const CONCURRENCY = Math.max(
-  1,
-  Number(process.env.CODEX_WF_CONCURRENCY ?? Math.min(16, (os.cpus()?.length ?? 4) - 2))
-);
+/** Parse an env value as a finite number, falling back when missing or non-numeric — a typo like
+ *  CODEX_WF_CONCURRENCY=abc must NOT become NaN and silently disable the limiter / fan-out / budget. */
+export function finiteOr(raw: unknown, fallback: number): number {
+  if (raw == null || (typeof raw === "string" && raw.trim() === "")) return fallback; // unset/empty == use the default (Number("") is 0)
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+export const CONCURRENCY = Math.max(1, finiteOr(process.env.CODEX_WF_CONCURRENCY, Math.min(16, (os.cpus()?.length ?? 4) - 2)));
 export const CWD = process.env.CODEX_WF_CWD ?? process.cwd();
-export const EST_TOKENS = Number(process.env.CODEX_WF_EST_TOKENS ?? 8000);
+export const EST_TOKENS = finiteOr(process.env.CODEX_WF_EST_TOKENS, 8000);
 const _b = process.env.CODEX_WF_BUDGET;
-export let BUDGET: number | null = _b ? Number(_b) : null; // null = unlimited (NOT 0)
+export let BUDGET: number | null = _b && Number.isFinite(Number(_b)) ? Number(_b) : null; // null = unlimited; malformed = unlimited (NOT NaN)
 export const AGENT_CAP = 1000; // lifetime spawn backstop
 export const MAX_BATCH = 4096; // max items in one parallel()/pipeline()
 
@@ -48,18 +52,22 @@ export function log(msg: string): void {
 
 // ---- concurrency: ONE shared semaphore, acquired around the LEAF SDK call only ----
 // (not around orchestration) so nested pipeline->parallel->agent can never deadlock or exceed cap.
-class Semaphore {
+export class Semaphore {
   private active = 0;
   private queue: Array<() => void> = [];
   constructor(private readonly max: number) {}
   async run<T>(fn: () => Promise<T>): Promise<T> {
+    // Acquire a free slot, or WAIT to be handed one by a releaser. The releaser hands its slot to
+    // the next waiter WITHOUT decrementing, so `active` never transiently drops and lets a new
+    // caller sneak past the cap (the off-by-one that could exceed CONCURRENCY).
     if (this.active >= this.max) await new Promise<void>((res) => this.queue.push(res));
-    this.active++;
+    else this.active++;
     try {
       return await fn();
     } finally {
-      this.active--;
-      this.queue.shift()?.();
+      const next = this.queue.shift();
+      if (next) next(); // hand our slot to the next waiter; active stays unchanged
+      else this.active--; // no waiter: actually free the slot
     }
   }
 }
@@ -114,7 +122,9 @@ function makeNullable(sub: any): void {
  *  optional props (not in the original `required`) are widened to nullable so the model may emit null. */
 export function strict(node: any): any {
   if (node && typeof node === "object" && !Array.isArray(node)) {
-    if (node.type === "object" && node.properties && typeof node.properties === "object") {
+    const t = node.type;
+    const isObject = t === "object" || (Array.isArray(t) && t.includes("object")); // also handle a nullable-widened object: ["object","null"]
+    if (isObject && node.properties && typeof node.properties === "object") {
       const required = new Set<string>(Array.isArray(node.required) ? node.required : []);
       for (const [k, sub] of Object.entries(node.properties)) {
         if (!required.has(k)) makeNullable(sub);
@@ -133,6 +143,35 @@ function toStrictJsonSchema(schema: any): any {
   if (isZod(schema)) js = zodToJsonSchema(schema, { target: "openAi" } as any);
   else js = JSON.parse(JSON.stringify(schema));
   return strict(js);
+}
+
+/** Reject z.optional() in a workflow schema (use .nullable()): OpenAI strict requires every key
+ *  present, and the engine emits non-required props as nullable, so .optional() round-trips wrong. */
+export function assertNoOptional(schema: any, where = "schema"): void {
+  const seen = new Set<any>();
+  const walk = (s: any): void => {
+    if (!s || typeof s !== "object" || seen.has(s)) return;
+    seen.add(s);
+    const def = s._def;
+    if (def?.typeName === "ZodOptional") throw new Error(`${where}: use .nullable() not .optional() for caller-optional fields`);
+    for (const v of Object.values(s)) walk(v);
+    if (def) for (const v of Object.values(def)) walk(v);
+    if (def?.shape) {
+      const shape = typeof def.shape === "function" ? def.shape() : def.shape;
+      for (const v of Object.values(shape)) walk(v);
+    }
+  };
+  walk(schema);
+}
+
+/** OpenAI structured outputs require the root schema to be an OBJECT (no array/union/anyOf root). */
+function assertObjectRoot(schema: any): void {
+  const js = isZod(schema) ? zodToJsonSchema(schema, { target: "openAi" } as any) : schema;
+  const t = (js as any)?.type;
+  const isObject = t === "object" || (Array.isArray(t) && t.includes("object"));
+  if (!isObject || (js as any)?.anyOf) {
+    throw new Error("output schema root must be an object (OpenAI structured outputs reject an array/union/anyOf root); wrap it in z.object({ ... })");
+  }
 }
 function validate(schema: any, obj: unknown): { ok: boolean; error?: string } {
   if (isZod(schema)) {
@@ -226,7 +265,10 @@ async function runOnce(
       log("WARNING: token usage unreadable for an agent; budget undercounts this run");
     }
   }
-  if (o.schema == null) return res.text;
+  if (o.schema == null) {
+    if (!res.text.trim()) throw new Error("agent returned an empty response"); // empty turn == failure, not blank coverage
+    return res.text;
+  }
   let obj: unknown;
   try {
     obj = JSON.parse(res.text);
@@ -240,6 +282,11 @@ async function runOnce(
 
 export async function agent(prompt: string, opts: AgentOpts = {}): Promise<any> {
   const o = opts;
+  if (o.schema != null) {
+    // Fail fast and loudly on schema misuse (clearer than silently retrying to null).
+    if (isZod(o.schema)) assertNoOptional(o.schema, "agent schema");
+    assertObjectRoot(o.schema);
+  }
   const composed = composePrompt(prompt, o);
   const sandbox = o.sandbox ?? "read-only";
 
@@ -276,7 +323,9 @@ export async function agent(prompt: string, opts: AgentOpts = {}): Promise<any> 
 
 // ---- worktree isolation: Node (out of sandbox) runs git; the agent only edits files ----
 const _collected: Array<{ branch: string; diff: string }> = [];
-const _liveWorktrees = new Set<string>();
+// Track ONLY this process's worktrees (with their base repo) so cleanup never removes another
+// process's / another tool's cxwt-* worktree, and so custom-cwd worktrees are still reaped.
+const _liveWorktrees = new Map<string, { base: string; branch: string }>();
 
 function git(repo: string, args: string[]): string {
   return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
@@ -287,7 +336,7 @@ async function agentWorktree(composed: string, o: AgentOpts): Promise<unknown> {
   const wt = fs.mkdtempSync(path.join(os.tmpdir(), "cxwt-"));
   const branch = "cxwf/" + path.basename(wt);
   execFileSync("git", ["-C", base, "worktree", "add", "-q", "-b", branch, wt, "HEAD"], { stdio: "ignore" });
-  _liveWorktrees.add(wt);
+  _liveWorktrees.set(wt, { base, branch });
   let result: unknown;
   let diff = "";
   try {
@@ -323,19 +372,12 @@ export function collectedDiffs(): Array<{ branch: string; diff: string }> {
   return [..._collected];
 }
 
-// Sync cleanup on interrupts (an async exit handler is a no-op on SIGINT/SIGTERM). Scan-and-prune
-// `git worktree list --porcelain` for cxwt-* so leaks from prior crashes are also reaped.
+// Sync cleanup on interrupts (an async exit handler is a no-op on SIGINT/SIGTERM). Removes ONLY
+// this process's own tracked worktrees — never a global cxwt-* scan, which could delete another
+// process's live worktree and branch (and which also missed custom-cwd worktrees).
 function cleanupLeakedWorktrees(): void {
-  try {
-    const out = execFileSync("git", ["-C", CWD, "worktree", "list", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    for (const line of out.split("\n")) {
-      if (line.startsWith("worktree ")) {
-        const wt = line.slice("worktree ".length).trim();
-        if (path.basename(wt).startsWith("cxwt-")) removeWorktree(CWD, wt, "cxwf/" + path.basename(wt));
-      }
-    }
-  } catch {
-    /* not a git repo / no worktrees */
+  for (const [wt, { base, branch }] of [..._liveWorktrees]) {
+    removeWorktree(base, wt, branch);
   }
 }
 let _cleanupRegistered = false;
@@ -427,6 +469,12 @@ function cacheSet(key: string, value: unknown): void {
 const RUNS_ROOT = path.join(CWD, ".codex", "ultracode", "runs");
 let _currentRun: string | null = null;
 
+/** A run id is `<unix-seconds>-<6 hex>` (see startRun). Validate before joining it into a path so an
+ *  MCP caller cannot traverse out of the runs directory via `workflow_status`. */
+export function isValidRunId(id: string): boolean {
+  return /^\d+-[0-9a-f]{6}$/.test(id);
+}
+
 export function startRun(label?: string): { id: string; path: string } {
   const id = `${Math.floor(Date.now() / 1000)}-${crypto.randomUUID().slice(0, 6)}`;
   const p = path.join(RUNS_ROOT, id);
@@ -435,19 +483,20 @@ export function startRun(label?: string): { id: string; path: string } {
   _currentRun = p;
   return { id, path: p };
 }
-export function saveResult(name: string, obj: unknown): void {
-  if (_currentRun == null) startRun();
-  fs.writeFileSync(path.join(_currentRun!, "results", `${name}.json`), JSON.stringify(obj, null, 2));
+export function saveResult(name: string, obj: unknown, runDir?: string): void {
+  const dir = runDir ?? _currentRun ?? startRun().path; // explicit runDir avoids cross-run corruption under concurrency
+  fs.mkdirSync(path.join(dir, "results"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "results", `${name}.json`), JSON.stringify(obj, null, 2));
 }
-export function writeLedger(sections: Record<string, string> | string): void {
-  if (_currentRun == null) startRun();
+export function writeLedger(sections: Record<string, string> | string, runDir?: string): void {
+  const dir = runDir ?? _currentRun ?? startRun().path;
   const body =
     typeof sections === "string"
       ? sections
       : Object.entries(sections)
           .map(([h, b]) => `## ${h}\n\n${b}`)
           .join("\n\n");
-  fs.writeFileSync(path.join(_currentRun!, "ledger.md"), body + "\n");
+  fs.writeFileSync(path.join(dir, "ledger.md"), body + "\n");
 }
 
 // test seam: let offline tests set the budget without re-importing

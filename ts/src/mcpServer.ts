@@ -28,7 +28,7 @@ import { z } from "zod";
 import * as wf from "./codexWorkflow.js";
 import { reviewThenVerify } from "./codexPatterns.js";
 
-const MAX_FANOUT = Number(process.env.ULTRACODE_MAX_FANOUT ?? 32); // bound recursion/resource use
+const MAX_FANOUT = wf.finiteOr(process.env.ULTRACODE_MAX_FANOUT, 32); // bound recursion/resource use (NaN-safe)
 
 const server = new McpServer({ name: "ultracode", version: "0.1.0" });
 
@@ -40,8 +40,8 @@ server.tool(
     "Returns the synthesized result and a run_id. Non-interactive; workers cannot run shell.",
   { task: z.string(), n: z.number().int().optional() },
   async ({ task, n }: { task: string; n?: number }) => {
-    const fan = Math.max(1, Math.min(MAX_FANOUT, n ?? wf.CONCURRENCY));
-    const { id } = wf.startRun(`ultracode: ${task.slice(0, 60)}`);
+    const fan = Math.max(1, Math.floor(Math.min(MAX_FANOUT, n ?? wf.CONCURRENCY)));
+    const { id, path: runDir } = wf.startRun(`ultracode: ${task.slice(0, 60)}`);
     const workers = await wf.parallel(
       Array.from({ length: fan }, (_, i) => () =>
         wf.agent(`${task}\n\n(You are worker ${i + 1} of ${fan}. Work independently; return your findings as raw data.)`, {
@@ -50,14 +50,19 @@ server.tool(
       )
     );
     const ok = workers.filter((w) => w != null);
-    wf.saveResult("workers", ok);
+    wf.saveResult("workers", { requested: fan, succeeded: ok.length, failed: fan - ok.length, outputs: ok }, runDir);
+    if (ok.length === 0) {
+      // Don't synthesize confident prose over zero coverage — report the failure instead.
+      wf.writeLedger({ Task: task, Workers: `0/${fan}`, Error: "all workers failed" }, runDir);
+      return { content: [{ type: "text" as const, text: JSON.stringify({ run_id: id, requested: fan, workers: 0, failed: fan, result: null, error: "all workers failed — no coverage" }) }] };
+    }
     const synthesis = await wf.agent(
       `Synthesize one best answer from these ${ok.length} independent worker outputs for the task.\n\nTASK:\n${task}\n\n` +
         ok.map((w, i) => `WORKER ${i + 1}:\n${typeof w === "string" ? w : JSON.stringify(w)}`).join("\n\n"),
       { role: "synthesizer" }
     );
-    wf.writeLedger({ Task: task, Workers: String(ok.length), Synthesis: String(synthesis ?? "") });
-    return { content: [{ type: "text" as const, text: JSON.stringify({ run_id: id, workers: ok.length, result: synthesis }) }] };
+    wf.writeLedger({ Task: task, Workers: `${ok.length}/${fan}`, Synthesis: String(synthesis ?? "") }, runDir);
+    return { content: [{ type: "text" as const, text: JSON.stringify({ run_id: id, requested: fan, workers: ok.length, failed: fan - ok.length, result: synthesis }) }] };
   }
 );
 
@@ -67,11 +72,12 @@ server.tool(
   "Review a target across dimensions; each finding is adversarially verified before it survives. Returns confirmed findings + run_id.",
   { dimensions: z.array(z.string()), target: z.string().optional() },
   async ({ dimensions, target }: { dimensions: string[]; target?: string }) => {
-    const { id } = wf.startRun(`review: ${(target ?? "cwd").slice(0, 60)}`);
+    const { id, path: runDir } = wf.startRun(`review: ${(target ?? "cwd").slice(0, 60)}`);
     const FIND = z.object({ findings: z.array(z.object({ title: z.string(), detail: z.string() })) });
-    const confirmed = await reviewThenVerify(dimensions, FIND, target ?? "the code in this directory");
-    wf.saveResult("confirmed", confirmed);
-    return { content: [{ type: "text" as const, text: JSON.stringify({ run_id: id, confirmed }) }] };
+    const { confirmed, failed, reviewed } = await reviewThenVerify(dimensions, FIND, target ?? "the code in this directory");
+    wf.saveResult("confirmed", { confirmed, reviewed, failed }, runDir);
+    // Surface failed dimensions so an empty `confirmed` from reviewer failures isn't read as "clean".
+    return { content: [{ type: "text" as const, text: JSON.stringify({ run_id: id, confirmed, reviewed, failed_dimensions: failed }) }] };
   }
 );
 
@@ -81,9 +87,16 @@ server.tool(
   "Read the run ledger (run.json + ledger.md) for a run_id produced by an ultracode tool.",
   { run_id: z.string() },
   async ({ run_id }: { run_id: string }) => {
+    if (!wf.isValidRunId(run_id)) {
+      // Reject path traversal and typos instead of joining an arbitrary string into the runs path.
+      return { content: [{ type: "text" as const, text: JSON.stringify({ run_id, found: false, error: "invalid run_id (expected <unix-seconds>-<6 hex>)" }) }] };
+    }
     const dir = path.join(process.env.CODEX_WF_CWD ?? process.cwd(), ".codex", "ultracode", "runs", run_id);
+    if (!fs.existsSync(dir)) {
+      return { content: [{ type: "text" as const, text: JSON.stringify({ run_id, found: false, error: "run not found" }) }] };
+    }
     const read = (f: string) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "");
-    const status = { run: read(path.join(dir, "run.json")), ledger: read(path.join(dir, "ledger.md")) };
+    const status = { run_id, found: true, run: read(path.join(dir, "run.json")), ledger: read(path.join(dir, "ledger.md")) };
     return { content: [{ type: "text" as const, text: JSON.stringify(status) }] };
   }
 );

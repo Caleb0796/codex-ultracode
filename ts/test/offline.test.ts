@@ -24,6 +24,7 @@ vi.mock("../src/codexClient.js", () => ({
       if (/FAILME/.test(p)) throw new Error("boom");
       let text = "ans";
       if (/WRAPJSON/.test(p)) text = 'Sure! Here it is:\n{"answer": 42}\nLet me know if you need more.';
+      else if (/EMPTYME/.test(p)) text = "";
       else if (/acting as: skeptic/.test(p)) {
         if (ctl.skeptic === "all_true") text = JSON.stringify({ real: true, why: "x" });
         else if (ctl.skeptic === "all_false") text = JSON.stringify({ real: false, why: "x" });
@@ -214,5 +215,77 @@ describe("strict widens nested + array schemas", () => {
     expect(o.properties.list.items.required).toEqual(["a"]); // array item object: all required
     expect(o.properties.list.items.additionalProperties).toBe(false);
     expect(o.properties.list.items.properties.a.type).toEqual(["boolean", "null"]);
+  });
+});
+
+describe("confirmed-finding fixes (review run 1781597331-21abba)", () => {
+  it("#4/#13/#16 finiteOr falls back on non-finite, accepts valid numbers", () => {
+    expect(wf.finiteOr("abc", 5)).toBe(5);
+    expect(wf.finiteOr("", 5)).toBe(5);
+    expect(wf.finiteOr(undefined, 7)).toBe(7);
+    expect(wf.finiteOr("12", 5)).toBe(12);
+  });
+
+  it("#2 semaphore never exceeds max when a new caller arrives mid-release", async () => {
+    const sem = new wf.Semaphore(1);
+    let active = 0, peak = 0;
+    let releaseA: () => void = () => {};
+    const gateA = new Promise<void>((r) => (releaseA = r));
+    const run = (gate: Promise<void>) =>
+      sem.run(async () => { active++; peak = Math.max(peak, active); await gate; active--; });
+    const a = run(gateA);
+    await Promise.resolve();
+    const b = run(Promise.resolve());
+    releaseA();
+    const c = run(Promise.resolve()); // arrives synchronously right after A releases
+    await Promise.all([a, b, c]);
+    expect(peak).toBeLessThanOrEqual(1);
+  });
+
+  it("#1 saveResult/writeLedger honor an explicit run dir (run isolation)", () => {
+    const r1 = wf.startRun("iso-a");
+    const r2 = wf.startRun("iso-b"); // overwrites the module-global current run
+    wf.saveResult("x", { v: 1 }, r1.path);
+    wf.writeLedger({ S: "for-r1" }, r1.path);
+    expect(fs.existsSync(path.join(r1.path, "results", "x.json"))).toBe(true);
+    expect(fs.existsSync(path.join(r2.path, "results", "x.json"))).toBe(false);
+    expect(fs.readFileSync(path.join(r1.path, "ledger.md"), "utf8")).toContain("for-r1");
+  });
+
+  it("#5 agent() rejects a Zod schema using .optional() with a clear error", async () => {
+    const { z } = await import("zod");
+    await expect(wf.agent("x", { schema: z.object({ a: z.string().optional() }) })).rejects.toThrow(/nullable/i);
+  });
+
+  it("#6 agent() rejects a non-object root schema (array/union)", async () => {
+    const { z } = await import("zod");
+    await expect(wf.agent("x", { schema: z.array(z.number()) })).rejects.toThrow(/object/i);
+  });
+
+  it("#7 strict() applies required + additionalProperties to a non-required nested object", () => {
+    const s = { type: "object", properties: { outer: { type: "object", properties: { a: { type: "string" } } } }, required: [] };
+    const o = wf.strict(JSON.parse(JSON.stringify(s)));
+    expect(o.properties.outer.type).toEqual(["object", "null"]); // widened (non-required)
+    expect(o.properties.outer.required).toEqual(["a"]); // still strictified
+    expect(o.properties.outer.additionalProperties).toBe(false);
+  });
+
+  it("#9/#17 isValidRunId accepts startRun format and rejects traversal", () => {
+    expect(wf.isValidRunId("1781597331-21abba")).toBe(true);
+    expect(wf.isValidRunId("../../etc/passwd")).toBe(false);
+    expect(wf.isValidRunId("nope")).toBe(false);
+    expect(wf.isValidRunId("")).toBe(false);
+  });
+
+  it("#18 agent() treats an empty response as a failure (returns null)", async () => {
+    expect(await wf.agent("EMPTYME please")).toBeNull();
+  });
+
+  it("#14 reviewThenVerify reports failed dimensions instead of false-clean", async () => {
+    const { z } = await import("zod");
+    const FIND = z.object({ findings: z.array(z.object({ title: z.string(), detail: z.string() })) });
+    const r = await pat.reviewThenVerify(["FAILME", "clean"], FIND);
+    expect(r.failed).toContain("FAILME");
+    expect(Array.isArray(r.confirmed)).toBe(true);
   });
 });

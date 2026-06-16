@@ -18,24 +18,8 @@ function defaultKey(x: unknown): string {
   return typeof x === "object" ? JSON.stringify(x) : String(x);
 }
 
-/** Guard: reject z.optional() in a workflow schema (use .nullable() instead). Best-effort shape check. */
-export function assertNoOptional(schema: ZodTypeAny, where = "schema"): void {
-  const seen = new Set<any>();
-  const walk = (s: any) => {
-    if (!s || typeof s !== "object" || seen.has(s)) return;
-    seen.add(s);
-    const def = s._def;
-    if (def?.typeName === "ZodOptional")
-      throw new Error(`${where}: use .nullable() not .optional() for caller-optional fields`);
-    for (const v of Object.values(s)) walk(v);
-    if (def) for (const v of Object.values(def)) walk(v);
-    if (def?.shape) {
-      const shape = typeof def.shape === "function" ? def.shape() : def.shape;
-      for (const v of Object.values(shape)) walk(v);
-    }
-  };
-  walk(schema);
-}
+/** Re-exported from the engine, where it now also guards the agent() schema path (fail fast). */
+export { assertNoOptional } from "./codexWorkflow.js";
 
 /** Independent skeptics try to REFUTE `claim`; survives only by majority affirmation (tie = KILL). */
 export async function adversarialVerify(
@@ -193,24 +177,37 @@ export async function completenessCritic(originalRequest: string, workSummary: s
 
 /** Canonical ultracode review: one reviewer per dimension, each finding adversarially verified
  *  (pipeline = no barrier, each verifies as soon as its review lands). */
-export async function reviewThenVerify(dimensions: string[], findSchema: ZodTypeAny, target = "the code in this directory"): Promise<any[]> {
-  const review = (dim: string) => wf.agent(`Review ${target} for ${dim}. Return your findings.`, { schema: findSchema, role: `${dim} reviewer` });
-  const verify = (rev: any, dim: string) => {
-    const items: any[] = (rev && rev.findings) || [];
-    return wf.parallel(
-      items.map((f) => async () => ({
-        ...f,
-        dim,
-        verdict: await adversarialVerify(JSON.stringify(f), { lenses: ["correctness", "security", "reproduce"] }),
-      }))
-    );
-  };
+export async function reviewThenVerify(
+  dimensions: string[],
+  findSchema: ZodTypeAny,
+  target = "the code in this directory"
+): Promise<{ confirmed: any[]; failed: string[]; reviewed: string[] }> {
   const out = await wf.pipeline(
     dimensions,
-    (dim: string) => review(dim),
-    (rev: any, dim: string) => verify(rev, dim)
+    (dim: string) => wf.agent(`Review ${target} for ${dim}. Return your findings.`, { schema: findSchema, role: `${dim} reviewer` }),
+    async (rev: any, dim: string) => {
+      if (rev == null) return { dim, failed: true, confirmed: [] as any[] }; // reviewer agent failed — do NOT treat as "clean"
+      const items: any[] = (rev && rev.findings) || [];
+      const verified = await wf.parallel(
+        items.map((f) => async () => ({
+          ...f,
+          dim,
+          verdict: await adversarialVerify(JSON.stringify(f), { lenses: ["correctness", "security", "reproduce"] }),
+        }))
+      );
+      return { dim, failed: false, confirmed: verified.filter((f) => f && f.verdict?.survives) };
+    }
   );
-  const flat: any[] = [];
-  for (const sub of out) if (Array.isArray(sub)) for (const f of sub) if (f && f.verdict?.survives) flat.push(f);
-  return flat;
+  const confirmed: any[] = [];
+  const failed: string[] = [];
+  const reviewed: string[] = [];
+  dimensions.forEach((dim, i) => {
+    const r = out[i];
+    if (r == null || r.failed) failed.push(dim); // r == null => the verify stage itself threw
+    else {
+      reviewed.push(dim);
+      confirmed.push(...r.confirmed);
+    }
+  });
+  return { confirmed, failed, reviewed };
 }
